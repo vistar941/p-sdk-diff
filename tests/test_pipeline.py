@@ -137,6 +137,11 @@ class PipelineTests(unittest.TestCase):
         html = (folder / "ios-summary.html").read_text()
         self.assertEqual(html.count('value="UIKit"'), 1)
         self.assertIn("2 USRs scanned · 2 added", html)
+        self.assertIn("<th>ios-changes-###</th>", html)
+        for page, label in enumerate(
+            ["UIKit / swift", "UIKit / objective-c", "SwiftUI / swift"], 1
+        ):
+            self.assertIn(f"<td>{page:03d}</td>", html.split(label + "</td>")[1].split("</tr>")[0])
         self.assertNotIn("Unchanged", html)
         self.assertIn('<label for="module">', html)
         for i, module in enumerate(["UIKit", "UIKit", "SwiftUI"], 1):
@@ -146,6 +151,78 @@ class PipelineTests(unittest.TestCase):
             self.assertIn("All modules", page)
             self.assertIn("><summary>", page)
             self.assertNotIn("<script", page)
+
+    def test_detail_file_ranges_and_utf8_budget(self):
+        folder = self.root / "reports"
+        info = {"version": "27.3", "build": "sample", "exclude_objc_sendable": True}
+        report = snapshot.Report(folder, info, info)
+        row = {"symbols": [symbol("a", "View", "あ" * 166_400)], "relationships": []}
+        report.compare("Kit", "swift", {}, {"a": row, "b": row, "d": row})
+        small = {"symbols": [symbol("c", "Bar", "class Bar")], "relationships": []}
+        report.compare("Other", "swift", {}, {"c": small})
+        report.finish()
+        html = (folder / "ios-summary.html").read_text()
+        self.assertIn("<td>001–002</td>", html)
+        self.assertIn("<td>002</td>", html)
+        pages = sorted(folder.glob("ios-changes-*.html"))
+        self.assertEqual(len(pages), 2)
+        # Two entries fit together even though the page wrapper takes the file over 1 MB.
+        self.assertGreater(pages[0].stat().st_size, 1_000_000)
+        self.assertEqual(pages[0].read_text().count("<details "), 2)
+        self.assertLess(pages[1].stat().st_size, 1_000_000)
+        self.assertNotIn('value="Other"', pages[0].read_text())
+        self.assertIn('value="Other"', pages[1].read_text())
+        initial = snapshot.Report(self.root / "first", {}, info)
+        initial.compare("Kit", "swift", {}, {"a": row})
+        initial.finish()
+        self.assertIn("<td>—</td>", (self.root / "first/ios-summary.html").read_text())
+
+    def test_availability_only_shows_changed_platforms(self):
+        a = symbol("a", "Activity", "class Activity", "class")
+        ios = {"domain": "iOS", "introduced": {"major": 16, "minor": 1}}
+        platforms = ["macOS", "macCatalyst"]
+        a["availability"] = [ios] + [
+            {"domain": domain, "isUnconditionallyUnavailable": True} for domain in platforms
+        ]
+        self.compare("one", [a])
+        a["availability"] = [ios] + [
+            {"domain": domain, "introduced": {"major": 27, "minor": 3}} for domain in platforms
+        ]
+        page = (self.compare("two", [a]) / "ios-changes-001.html").read_text()
+        for domain in platforms:
+            self.assertIn(f"- @available({domain}, unavailable)", page)
+            self.assertIn(f"+ @available({domain} 27.3, *)", page)
+        self.assertNotIn("@available(iOS", page)
+        self.assertNotIn("declarationFragments", page)
+        self.assertNotIn("class Activity", page)
+
+    def test_availability_and_documentation(self):
+        a = symbol("a", "foo", "func foo()")
+        a["docComment"] = {"lines": [{"text": "Before"}]}
+        self.compare("one", [a])
+        a["availability"] = [
+            {"domain": "tvOS", "deprecated": {"major": 27, "patch": 1}, "message": "<script>"}
+        ]
+        a["docComment"] = {"lines": [{"text": "After"}]}
+        page = (self.compare("two", [a]) / "ios-changes-001.html").read_text()
+        self.assertIn("+ @available(tvOS, deprecated: 27.0.1, message:", page)
+        self.assertIn("&lt;script&gt;", page)
+        for doc in ("Before", "After"):
+            self.assertIn(f"/// {doc}\nfunc foo()", page)
+        del a["availability"]
+        page = (self.compare("three", [a]) / "ios-changes-001.html").read_text()
+        self.assertIn("- @available(tvOS, deprecated:", page)
+        self.assertNotIn("/// After", page)
+
+    def test_variant_availability_stays_with_declaration(self):
+        a = symbol("a", "foo", "func foo()")
+        b = symbol("a", "foo", "func foo() async")
+        self.compare("one", [a, b])
+        b["availability"] = [{"domain": "watchOS", "isUnconditionallyUnavailable": True}]
+        b["docComment"] = {"lines": [{"text": "Async"}]}
+        page = (self.compare("two", [a, b]) / "ios-changes-001.html").read_text()
+        self.assertIn("/// Async\n@available(watchOS, unavailable)\nfunc foo() async", page)
+        self.assertEqual(page.count("@available(watchOS"), 1)
 
     def test_changes_and_extension(self):
         ext = symbol("s:e:type", "View", "extension View where Self: P", "extension")

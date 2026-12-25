@@ -13,6 +13,7 @@ h1,h2,h3{letter-spacing:-.025em}small{opacity:.75}pre{white-space:pre-wrap;overf
 padding:1em;background:#8881;border-left:4px solid #888} .old{border-color:#ea6657}
 .new{border-color:#23ad78}table{border-collapse:collapse;width:100%}td,th{padding:.45em;
 text-align:right;border-bottom:1px solid #8885}td:first-child,th:first-child{text-align:left}
+.availability .old{background:#ea66572b}.availability .new{background:#23ad782b}
 summary{cursor:pointer;padding:.5rem 0}details{overflow-wrap:anywhere}
 .picker{display:none;align-items:center;gap:.75rem;margin:1.25rem 0;font-weight:600}
 .picker select{font:inherit;font-weight:400;max-width:100%;min-width:0;padding:.4rem .7rem;
@@ -22,7 +23,8 @@ select:focus-visible,summary:focus-visible{outline:2px solid #438af3;outline-off
 @supports selector(select:has(option:checked)){.picker{display:flex}}
 """
 PAGE_START = "</style><body>"
-PAGE_SIZE = 480_000
+PAGE_SIZE = 1_000_000
+PAGE_END = "</main></body></html>"
 
 
 def page_header(heading, modules):
@@ -58,34 +60,63 @@ def declaration(symbol):
     return text or symbol.get("names", {}).get("title", "")
 
 
-def availability(symbol):
-    for item in symbol.get("availability", []):
-        if item.get("domain", "").lower() != "ios":
-            continue
-        values = []
-        for key in ("introduced", "deprecated", "obsoleted"):
-            if key in item:
-                v = item[key]
-                number = f"{v['major']}.{v.get('minor', 0)}"
-                if v.get("patch"):
-                    number += "." + str(v["patch"])
-                values.append(f"{key}: {number}")
-        for flag in ("Deprecated", "Unavailable"):
-            if item.get("isUnconditionally" + flag):
-                values.append(flag.lower())
-        if values:
-            if symbol["identifier"]["interfaceLanguage"] == "swift":
-                if len(values) == 1 and values[0].startswith("introduced: "):
-                    return "@available(iOS " + values[0].split()[-1] + ", *)\n"
-                return "@available(iOS, " + ", ".join(values) + ")\n"
-            return "// iOS " + ", ".join(values) + "\n"
-    return ""
+def availability_line(symbol, item):
+    domain = item.get("domain") or "*"
+    values = []
+    for key in ("introduced", "deprecated", "obsoleted"):
+        if key in item:
+            v = item[key]
+            number = f"{v['major']}.{v.get('minor', 0)}"
+            if v.get("patch"):
+                number += "." + str(v["patch"])
+            values.append(f"{key}: {number}")
+    for flag in ("Deprecated", "Unavailable"):
+        if item.get("isUnconditionally" + flag):
+            values.append(flag.lower())
+    for key in ("renamed", "message"):
+        if key in item:
+            values.append(f"{key}: " + json.dumps(item[key], ensure_ascii=False))
+    if not values:
+        return ""
+    if symbol["identifier"]["interfaceLanguage"] != "swift":
+        return "// " + domain + " " + ", ".join(values)
+    if len(values) == 1 and values[0].startswith("introduced: ") and domain != "*":
+        return f"@available({domain} {values[0].split()[-1]}, *)"
+    return f"@available({domain}, " + ", ".join(values) + ")"
 
 
-def render(row, index):
+def availability_diff(old, new):
+    # Keep annotations attached to their declarations for overloaded variants.
+    if not all(row and len(row["symbols"]) == 1 for row in (old, new)):
+        return ""
+
+    def annotations(row):
+        symbol = row["symbols"][0]
+        return Counter(
+            filter(
+                None, (availability_line(symbol, entry) for entry in symbol.get("availability", []))
+            )
+        )
+
+    before, after = annotations(old), annotations(new)
+    lines = []
+    for sign, side, changes in (("-", "old", before - after), ("+", "new", after - before)):
+        for line in sorted(changes.elements()):
+            lines.append(f'<span class="{side}">{sign} {escape(line)}</span>')
+    if not lines:
+        return ""
+    return '<small>Availability</small><pre class="availability">' + "\n".join(lines) + "</pre>"
+
+
+def render(row, index, *, domains="ios"):
     lines = []
     for symbol in row["symbols"]:
-        code = availability(symbol) + declaration(symbol)
+        annotations = [
+            availability_line(symbol, entry)
+            for entry in symbol.get("availability", [])
+            if domains == "all" or (domains == "ios" and entry.get("domain", "").lower() == "ios")
+        ]
+        code = "\n".join([*filter(None, annotations), declaration(symbol)])
         for edge in row["relationships"]:
             parent = index.get(edge["target"])
             if edge["kind"] == "memberOf" and parent and parent["symbols"]:
@@ -141,15 +172,25 @@ class Report:
             self.page += 1
             path = self.folder / f"ios-changes-{self.page:03d}.html"
             header = page_header(self.heading, self.page_modules)
-            path.write_text(header + "".join(self.buffer) + "</main></body></html>")
+            path.write_text(header + "".join(self.buffer) + PAGE_END, encoding="utf-8")
             self.page_modules.clear()
             self.buffer.clear()
             self.size = 0
+
+    def append_detail(self, module, token, item):
+        size = len(item.encode("utf-8"))
+        if self.size + size > PAGE_SIZE:
+            self.flush()
+        self.page_modules[module] = token
+        self.buffer.append(item)
+        self.size += size
+        return self.page + 1
 
     def compare(self, module, language, before, after):
         label = escape(module + " / " + language)
         token = self.modules.get(module, f"m{len(self.modules)}")
         counts = Counter(total=len(after))
+        first_page = None
         if not self.initial:
             for usr in sorted(before.keys() | after.keys()):
                 old, new = before.get(usr), after.get(usr)
@@ -157,9 +198,18 @@ class Report:
                     continue
                 kind = "added" if not old else "removed" if not new else "changed"
                 counts[kind] += 1
-                a = render(old, before) if old else ""
-                b = render(new, after) if new else ""
-                if a == b:
+                delta = availability_diff(old, new)
+                domains = "none" if delta else "ios"
+                if old and new and not delta:
+                    previous = [s.get("availability", []) for s in old["symbols"]]
+                    current = [s.get("availability", []) for s in new["symbols"]]
+                    if previous != current:
+                        domains = "all"
+                a = render(old, before, domains=domains) if old else ""
+                b = render(new, after, domains=domains) if new else ""
+                if delta and a == b:
+                    a = b = ""
+                elif a == b:
                     a, b = (
                         json.dumps(r, ensure_ascii=False, indent=2, sort_keys=True)
                         for r in (old, new)
@@ -167,26 +217,29 @@ class Report:
                 symbols = (new or old)["symbols"]
                 name = ".".join(symbols[0].get("pathComponents", [])) if symbols else usr
                 item = f'<details data-module="{token}"><summary>{label} · <b>{kind}</b> · {escape(name)}</summary>'
+                item += delta
                 for side, text in (("old", a), ("new", b)):
                     if text:
                         item += f'<small>{side}</small><pre class="{side}">{escape(text)}</pre>'
                 item += f"<small>{escape(usr)}</small></details>"
-                size = len(item.encode())
-                if self.size + size > PAGE_SIZE:
-                    self.flush()
-                self.page_modules[module] = token
-                self.buffer.append(item)
-                self.size += size
+                last_page = self.append_detail(module, token, item)
+                if first_page is None:
+                    first_page = last_page
         self.totals.update(counts)
         self.module_totals[module].update(counts)
         if self.initial or len(counts) > 1:
             self.modules[module] = token
+            pages = "—"
+            if first_page is not None:
+                pages = f"{first_page:03d}"
+                if last_page != first_page:
+                    pages += f"–{last_page:03d}"
             self.rows.append(
                 f'<tr data-module="{token}"><td>{label}</td>'
                 + "".join(
                     f"<td>{counts[k]:,}</td>" for k in ("total", "added", "removed", "changed")
                 )
-                + "</tr>"
+                + f"<td>{pages}</td></tr>"
             )
 
     def finish(self):
@@ -197,9 +250,7 @@ class Report:
         if notes:
             body += "\n\n### Incomplete extraction\n" + notes
         (self.folder / "body.md").write_text(body)
-        table = (
-            "<table><tr><th>Module / language</th><th>USRs</th><th>+</th><th>−</th><th>Δ</th></tr>"
-        )
+        table = "<table><tr><th>Module / language</th><th>USRs</th><th>+</th><th>−</th><th>Δ</th><th>ios-changes-###</th></tr>"
         html = page_header(self.heading, self.modules)
         html += f'<p data-module="all">{summary}</p>'
         for module, token in self.modules.items():
