@@ -1,0 +1,210 @@
+"""Render a private PR summary and self-contained, escaped HTML pages."""
+
+import json
+from collections import Counter, defaultdict
+from html import escape
+
+HEADER = """<!doctype html><html lang="en"><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>iOS SDK changes</title>
+<style>
+:root{color-scheme:light dark}body{font:15px/1.5 system-ui;margin:2rem auto;max-width:68rem;padding:0 1rem}
+h1,h2,h3{letter-spacing:-.025em}small{opacity:.75}pre{white-space:pre-wrap;overflow-wrap:anywhere;
+padding:1em;background:#8881;border-left:4px solid #888} .old{border-color:#ea6657}
+.new{border-color:#23ad78}table{border-collapse:collapse;width:100%}td,th{padding:.45em;
+text-align:right;border-bottom:1px solid #8885}td:first-child,th:first-child{text-align:left}
+summary{cursor:pointer;padding:.5rem 0}details{overflow-wrap:anywhere}
+.picker{display:none;align-items:center;gap:.75rem;margin:1.25rem 0;font-weight:600}
+.picker select{font:inherit;font-weight:400;max-width:100%;min-width:0;padding:.4rem .7rem;
+background:Canvas;color:CanvasText;border:1px solid #8888;border-radius:.55rem}
+select:focus-visible,summary:focus-visible{outline:2px solid #438af3;outline-offset:3px}
+.filtered{display:none}
+@supports selector(select:has(option:checked)){.picker{display:flex}}
+"""
+PAGE_START = "</style><body>"
+PAGE_SIZE = 480_000
+
+
+def page_header(heading, modules):
+    # Native controls and CSS keep standalone reports usable without JavaScript.
+    # Only generated IDs enter selectors. Module names are escaped display text.
+    rules, options = [], []
+    for module in sorted(modules, key=str.casefold):
+        token = modules[module]
+        options.append(
+            f'<option class="{token}" value="{escape(module)}">{escape(module)}</option>'
+        )
+        selected = f".picker:has(option.{token}:checked)"
+        rules.append(f"{selected} ~ main [data-module]:not([data-module={token}]){{display:none}}")
+        rules.append(f"{selected} ~ main .filtered.{token}{{display:block}}")
+    picker = ""
+    if options:
+        picker = (
+            '<div class="picker"><label for="module">Module</label><select id="module">'
+            '<option value="">All modules</option>' + "".join(options) + "</select></div>"
+        )
+    return HEADER + "\n".join(rules) + PAGE_START + heading + picker + "<main>"
+
+
+def count_summary(counts):
+    return (
+        f"{counts['total']:,} USRs scanned · {counts['added']:,} added · "
+        f"{counts['removed']:,} removed · {counts['changed']:,} changed"
+    )
+
+
+def declaration(symbol):
+    text = "".join(f["spelling"] for f in symbol.get("declarationFragments", []))
+    return text or symbol.get("names", {}).get("title", "")
+
+
+def availability(symbol):
+    for item in symbol.get("availability", []):
+        if item.get("domain", "").lower() != "ios":
+            continue
+        values = []
+        for key in ("introduced", "deprecated", "obsoleted"):
+            if key in item:
+                v = item[key]
+                number = f"{v['major']}.{v.get('minor', 0)}"
+                if v.get("patch"):
+                    number += "." + str(v["patch"])
+                values.append(f"{key}: {number}")
+        for flag in ("Deprecated", "Unavailable"):
+            if item.get("isUnconditionally" + flag):
+                values.append(flag.lower())
+        if values:
+            if symbol["identifier"]["interfaceLanguage"] == "swift":
+                if len(values) == 1 and values[0].startswith("introduced: "):
+                    return "@available(iOS " + values[0].split()[-1] + ", *)\n"
+                return "@available(iOS, " + ", ".join(values) + ")\n"
+            return "// iOS " + ", ".join(values) + "\n"
+    return ""
+
+
+def render(row, index):
+    lines = []
+    for symbol in row["symbols"]:
+        code = availability(symbol) + declaration(symbol)
+        for edge in row["relationships"]:
+            parent = index.get(edge["target"])
+            if edge["kind"] == "memberOf" and parent and parent["symbols"]:
+                ext = parent["symbols"][0]
+                if ext["kind"]["identifier"] == "swift.extension":
+                    code = declaration(ext) + " {\n    " + code.replace("\n", "\n    ") + "\n}"
+                    break
+        lines.extend(
+            "/// " + line["text"] for line in symbol.get("docComment", {}).get("lines", [])
+        )
+        lines.append(code)
+    for edge in row["relationships"]:
+        if edge["kind"] not in ("memberOf", "extensionTo"):
+            lines.append("// " + edge["kind"] + " " + edge.get("targetFallback", edge["target"]))
+    return "\n".join(lines)
+
+
+class Report:
+    def __init__(self, folder, previous, info):
+        self.folder = folder
+        folder.mkdir(parents=True)
+        self.initial = not previous
+        self.title = f"iOS {info['version']} ({info['build']})"
+        self.subtitle = (
+            "Initial snapshot"
+            if self.initial
+            else f"Compared with iOS {previous['version']} ({previous['build']})"
+        )
+        if info["exclude_objc_sendable"]:
+            self.subtitle += (
+                " · Imported Objective-C classes omit Sendable and SendableMetatype conformances."
+            )
+        elif previous.get("exclude_objc_sendable"):
+            self.subtitle += " · Restored Sendable and SendableMetatype conformances on imported Objective-C classes are excluded from this comparison."
+        self.heading = f"<h1>{escape(self.title)}</h1><p>{escape(self.subtitle)}</p>"
+        self.rows = []
+        self.modules = {}
+        self.page_modules = {}
+        self.module_totals = defaultdict(Counter)
+        self.totals = Counter()
+        self.errors = []
+        self.page = 0
+        self.buffer = []
+        self.size = 0
+
+    def failure(self, key, reason, retained):
+        self.errors.append(
+            f"{key} · {reason} · {'previous data retained' if retained else 'no data'}"
+        )
+
+    def flush(self):
+        if self.buffer:
+            self.page += 1
+            path = self.folder / f"ios-changes-{self.page:03d}.html"
+            header = page_header(self.heading, self.page_modules)
+            path.write_text(header + "".join(self.buffer) + "</main></body></html>")
+            self.page_modules.clear()
+            self.buffer.clear()
+            self.size = 0
+
+    def compare(self, module, language, before, after):
+        label = escape(module + " / " + language)
+        token = self.modules.get(module, f"m{len(self.modules)}")
+        counts = Counter(total=len(after))
+        if not self.initial:
+            for usr in sorted(before.keys() | after.keys()):
+                old, new = before.get(usr), after.get(usr)
+                if old == new:
+                    continue
+                kind = "added" if not old else "removed" if not new else "changed"
+                counts[kind] += 1
+                a = render(old, before) if old else ""
+                b = render(new, after) if new else ""
+                if a == b:
+                    a, b = (
+                        json.dumps(r, ensure_ascii=False, indent=2, sort_keys=True)
+                        for r in (old, new)
+                    )
+                symbols = (new or old)["symbols"]
+                name = ".".join(symbols[0].get("pathComponents", [])) if symbols else usr
+                item = f'<details data-module="{token}"><summary>{label} · <b>{kind}</b> · {escape(name)}</summary>'
+                for side, text in (("old", a), ("new", b)):
+                    if text:
+                        item += f'<small>{side}</small><pre class="{side}">{escape(text)}</pre>'
+                item += f"<small>{escape(usr)}</small></details>"
+                size = len(item.encode())
+                if self.size + size > PAGE_SIZE:
+                    self.flush()
+                self.page_modules[module] = token
+                self.buffer.append(item)
+                self.size += size
+        self.totals.update(counts)
+        self.module_totals[module].update(counts)
+        if self.initial or len(counts) > 1:
+            self.modules[module] = token
+            self.rows.append(
+                f'<tr data-module="{token}"><td>{label}</td>'
+                + "".join(
+                    f"<td>{counts[k]:,}</td>" for k in ("total", "added", "removed", "changed")
+                )
+                + "</tr>"
+            )
+
+    def finish(self):
+        self.flush()
+        summary = count_summary(self.totals)
+        notes = "\n".join("- " + item for item in self.errors)
+        body = f"{self.subtitle}\n\n{summary}\n\nSee ios-summary and {self.page} detail page(s) in PR artifacts."
+        if notes:
+            body += "\n\n### Incomplete extraction\n" + notes
+        (self.folder / "body.md").write_text(body)
+        table = (
+            "<table><tr><th>Module / language</th><th>USRs</th><th>+</th><th>−</th><th>Δ</th></tr>"
+        )
+        html = page_header(self.heading, self.modules)
+        html += f'<p data-module="all">{summary}</p>'
+        for module, token in self.modules.items():
+            html += f'<p class="filtered {token}">{count_summary(self.module_totals[module])}</p>'
+        if notes:
+            html += "<h2>Incomplete extraction</h2><pre>" + escape(notes) + "</pre>"
+        html += table + "".join(self.rows) + "</table></main></body></html>"
+        (self.folder / "ios-summary.html").write_text(html)

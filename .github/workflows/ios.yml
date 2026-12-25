@@ -1,0 +1,247 @@
+name: iOS SDK diff
+on:
+  workflow_dispatch:
+    inputs:
+      exclude_objc_sendable:
+        description: Exclude Sendable and SendableMetatype conformances of imported Objective-C classes
+        type: boolean
+        default: true
+      xcode:
+        description: Xcode 27+ version or app (e.g. 27.3, 27.3 beta 2, 27.3 RC, 27.3 (27C5035i))
+        required: false
+        type: string
+  schedule:
+    - cron: '17 3 * * *'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: iphoneos-snapshot
+  cancel-in-progress: false
+
+env:
+  XCODE_REQUEST: ${{ inputs.xcode || vars.IOS_XCODE }}
+  PYTHONUTF8: '1'
+  EXCLUDE_OBJC_SENDABLE: ${{ github.event_name == 'schedule' || inputs.exclude_objc_sendable }}
+
+jobs:
+  plan:
+    if: >-
+      github.ref == 'refs/heads/main' &&
+      (github.event_name == 'workflow_dispatch' || vars.IOS_DAILY == 'true')
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+
+      - name: Validate Xcode request
+        run: python3 scripts/select_xcode.py plan
+      - name: Test the pipeline
+        run: python3 -m unittest discover -s tests
+
+  # A retry needs a new VM. Each job runs only when the previous one
+  # succeeded and explicitly reported that the requested Xcode was absent.
+  attempt_01:
+    needs: plan
+    runs-on: xcode-27
+    timeout-minutes: 330
+    outputs: &result
+      missing: ${{ steps.xcode.outputs.missing }}
+    steps: &attempt
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+
+      - name: Locate Xcode on this runner
+        id: xcode
+        run: python3 scripts/select_xcode.py find
+      - name: Create temporary workspace
+        if: steps.xcode.outputs.missing == 'false'
+        run: |
+          work=$(mktemp -d "$RUNNER_TEMP/sdk.XXXXXXXX")
+          echo "WORK=$work" >> "$GITHUB_ENV"
+
+      - name: Load private baseline
+        if: steps.xcode.outputs.missing == 'false'
+        id: baseline
+        env:
+          REPORTS_REPOSITORY: ${{ secrets.REPORTS_REPOSITORY }}
+          GH_TOKEN: ${{ secrets.REPORTS_TOKEN }}
+        run: python3 scripts/private.py checkout "$WORK"
+
+      - name: Extract device SDK symbol graphs
+        if: steps.baseline.outputs.mode == 'extract'
+        run: python3 scripts/extract.py "$WORK"
+
+      - name: Compare snapshots and render HTML
+        if: steps.baseline.outputs.mode == 'extract' || steps.baseline.outputs.mode == 'retry'
+        run: python3 scripts/snapshot.py "$WORK" "$WORK/destination"
+
+      - name: Publish private pull request and HTML
+        if: steps.baseline.outputs.mode == 'extract' || steps.baseline.outputs.mode == 'retry'
+        env:
+          REPORTS_REPOSITORY: ${{ secrets.REPORTS_REPOSITORY }}
+          GH_TOKEN: ${{ secrets.REPORTS_TOKEN }}
+        run: python3 scripts/private.py publish "$WORK"
+
+      - name: Remove temporary workspace
+        if: always()
+        run: |
+          if [[ "${WORK:-}" == "$RUNNER_TEMP"/sdk.* ]]; then
+            rm -rf -- "$WORK"
+          fi
+
+  attempt_02:
+    needs: attempt_01
+    if: needs.attempt_01.outputs.missing == 'true'
+    runs-on: xcode-27
+    timeout-minutes: 330
+    outputs: *result
+    steps: *attempt
+
+  attempt_03:
+    needs: attempt_02
+    if: needs.attempt_02.outputs.missing == 'true'
+    runs-on: xcode-27
+    timeout-minutes: 330
+    outputs: *result
+    steps: *attempt
+
+  attempt_04:
+    needs: attempt_03
+    if: needs.attempt_03.outputs.missing == 'true'
+    runs-on: xcode-27
+    timeout-minutes: 330
+    outputs: *result
+    steps: *attempt
+
+  attempt_05:
+    needs: attempt_04
+    if: needs.attempt_04.outputs.missing == 'true'
+    runs-on: xcode-27
+    timeout-minutes: 330
+    outputs: *result
+    steps: *attempt
+
+  attempt_06:
+    needs: attempt_05
+    if: needs.attempt_05.outputs.missing == 'true'
+    runs-on: xcode-27
+    timeout-minutes: 330
+    outputs: *result
+    steps: *attempt
+
+  attempt_07:
+    needs: attempt_06
+    if: needs.attempt_06.outputs.missing == 'true'
+    runs-on: xcode-27
+    timeout-minutes: 330
+    outputs: *result
+    steps: *attempt
+
+  attempt_08:
+    needs: attempt_07
+    if: needs.attempt_07.outputs.missing == 'true'
+    runs-on: xcode-27
+    timeout-minutes: 330
+    outputs: *result
+    steps: *attempt
+
+  attempt_09:
+    needs: attempt_08
+    if: needs.attempt_08.outputs.missing == 'true'
+    runs-on: xcode-27
+    timeout-minutes: 330
+    outputs: *result
+    steps: *attempt
+
+  attempt_10:
+    needs: attempt_09
+    if: needs.attempt_09.outputs.missing == 'true'
+    runs-on: xcode-27
+    timeout-minutes: 330
+    outputs: *result
+    steps: *attempt
+
+  attempt_11:
+    needs: attempt_10
+    if: needs.attempt_10.outputs.missing == 'true'
+    runs-on: xcode-27
+    timeout-minutes: 330
+    outputs: *result
+    steps: *attempt
+
+  attempt_12:
+    needs: attempt_11
+    if: needs.attempt_11.outputs.missing == 'true'
+    runs-on: xcode-27
+    timeout-minutes: 330
+    outputs: *result
+    steps: *attempt
+
+  attempt_13:
+    needs: attempt_12
+    if: needs.attempt_12.outputs.missing == 'true'
+    runs-on: xcode-27
+    timeout-minutes: 330
+    outputs: *result
+    steps: *attempt
+
+  attempt_14:
+    needs: attempt_13
+    if: needs.attempt_13.outputs.missing == 'true'
+    runs-on: xcode-27
+    timeout-minutes: 330
+    outputs: *result
+    steps: *attempt
+
+  attempt_15:
+    needs: attempt_14
+    if: needs.attempt_14.outputs.missing == 'true'
+    runs-on: xcode-27
+    timeout-minutes: 330
+    outputs: *result
+    steps: *attempt
+
+  attempt_16:
+    needs: attempt_15
+    if: needs.attempt_15.outputs.missing == 'true'
+    runs-on: xcode-27
+    timeout-minutes: 330
+    outputs: *result
+    steps: *attempt
+
+  attempt_17:
+    needs: attempt_16
+    if: needs.attempt_16.outputs.missing == 'true'
+    runs-on: xcode-27
+    timeout-minutes: 330
+    outputs: *result
+    steps: *attempt
+
+  attempt_18:
+    needs: attempt_17
+    if: needs.attempt_17.outputs.missing == 'true'
+    runs-on: xcode-27
+    timeout-minutes: 330
+    outputs: *result
+    steps: *attempt
+
+  attempt_19:
+    needs: attempt_18
+    if: needs.attempt_18.outputs.missing == 'true'
+    runs-on: xcode-27
+    timeout-minutes: 330
+    outputs: *result
+    steps: *attempt
+
+  attempt_20:
+    needs: attempt_19
+    if: needs.attempt_19.outputs.missing == 'true'
+    runs-on: xcode-27
+    timeout-minutes: 330
+    outputs: *result
+    steps: *attempt
