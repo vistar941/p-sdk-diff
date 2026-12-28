@@ -132,8 +132,12 @@ def run_task(task, sdk, target, work):
             if parent.suffix == ".framework" and parent.parent.parent.suffix == ".framework":
                 base.extend(["-F", parent.parent])
                 break
-        objc = base + ["-x", "objective-c-header", "-fobjc-arc", *headers]
-        commands = [objc]
+        objc = base + ["-x", "objective-c-header", "-fobjc-arc"]
+        commands = [objc + headers]
+        # Some SDK headers require their framework's umbrella header to be imported first.
+        ordered = sorted(headers, key=lambda header: header.name != name + ".h")
+        if ordered != headers:
+            commands.append(objc + ordered)
         if not any(
             re.search(rb"@(interface|class|protocol|import)\b", h.read_bytes()) for h in headers
         ):
@@ -141,6 +145,9 @@ def run_task(task, sdk, target, work):
     log = work / f"{name}-{tool}.log"
     with log.open("wb") as stderr:
         for command in commands:
+            if tool == "clang":
+                # A failed invocation can leave a partial graph behind.
+                (dest / "api.symbols.json").unlink(missing_ok=True)
             try:
                 result = subprocess.run(
                     command,
