@@ -2,7 +2,9 @@
 
 import json
 from collections import Counter, defaultdict
+from difflib import SequenceMatcher
 from html import escape
+from itertools import zip_longest
 
 HEADER = """<!doctype html><html lang="en"><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
@@ -13,7 +15,8 @@ h1,h2,h3{letter-spacing:-.025em}small{opacity:.75}pre{white-space:pre-wrap;overf
 padding:1em;background:#8881;border-left:4px solid #888} .old{border-color:#ea6657}
 .new{border-color:#23ad78}table{border-collapse:collapse;width:100%}td,th{padding:.45em;
 text-align:right;border-bottom:1px solid #8885}td:first-child,th:first-child{text-align:left}
-.availability .old{background:#ea66572b}.availability .new{background:#23ad782b}
+ins,del{text-decoration:none;border-radius:2px;box-decoration-break:clone}
+del{background:#ff53455c}ins{background:#25c87863}
 summary{cursor:pointer;padding:.5rem 0}details{overflow-wrap:anywhere}
 .picker{display:none;align-items:center;gap:.75rem;margin:1.25rem 0;font-weight:600}
 .picker select{font:inherit;font-weight:400;max-width:100%;min-width:0;padding:.4rem .7rem;
@@ -85,6 +88,29 @@ def availability_line(symbol, item):
     return f"@available({domain}, " + ", ".join(values) + ")"
 
 
+def highlight(old, new):
+    """Compare raw text, escaping each fragment before adding HTML markup."""
+    left, right = [], []
+
+    def append(a, b, equal):
+        if a:
+            left.append(escape(a) if equal else f"<del>{escape(a)}</del>")
+        if b:
+            right.append(escape(b) if equal else f"<ins>{escape(b)}</ins>")
+
+    before, after = old.splitlines(True), new.splitlines(True)
+    for kind, i, j, k, end in SequenceMatcher(None, before, after).get_opcodes():
+        a, b = "".join(before[i:j]), "".join(after[k:end])
+        if kind != "replace":
+            append(a, b, kind == "equal")
+            continue
+        # Bound the cost of comparing large, repetitive JSON blocks.
+        matcher = SequenceMatcher(None, a, b, autojunk=max(len(a), len(b)) > 4096)
+        for op, x, y, u, v in matcher.get_opcodes():
+            append(a[x:y], b[u:v], op == "equal")
+    return "".join(left), "".join(right)
+
+
 def availability_diff(old, new):
     # Keep annotations attached to their declarations for overloaded variants.
     if not all(row and len(row["symbols"]) == 1 for row in (old, new)):
@@ -92,17 +118,26 @@ def availability_diff(old, new):
 
     def annotations(row):
         symbol = row["symbols"][0]
-        return Counter(
-            filter(
-                None, (availability_line(symbol, entry) for entry in symbol.get("availability", []))
-            )
-        )
+        groups = defaultdict(Counter)
+        for entry in symbol.get("availability", []):
+            line = availability_line(symbol, entry)
+            if line:
+                groups[entry.get("domain") or "*"][line] += 1
+        return groups
 
     before, after = annotations(old), annotations(new)
-    lines = []
-    for sign, side, changes in (("-", "old", before - after), ("+", "new", after - before)):
-        for line in sorted(changes.elements()):
-            lines.append(f'<span class="{side}">{sign} {escape(line)}</span>')
+    removed, added = [], []
+    for domain in sorted(before.keys() | after.keys()):
+        a, b = before[domain], after[domain]
+        for old_line, new_line in zip_longest(
+            sorted((a - b).elements()), sorted((b - a).elements()), fillvalue=""
+        ):
+            left, right = highlight(old_line, new_line)
+            if left:
+                removed.append(f'<span class="old">- {left}</span>')
+            if right:
+                added.append(f'<span class="new">+ {right}</span>')
+    lines = removed + added
     if not lines:
         return ""
     return '<small>Availability</small><pre class="availability">' + "\n".join(lines) + "</pre>"
@@ -218,9 +253,10 @@ class Report:
                 name = ".".join(symbols[0].get("pathComponents", [])) if symbols else usr
                 item = f'<details data-module="{token}"><summary>{label} · <b>{kind}</b> · {escape(name)}</summary>'
                 item += delta
+                a, b = highlight(a, b)
                 for side, text in (("old", a), ("new", b)):
                     if text:
-                        item += f'<small>{side}</small><pre class="{side}">{escape(text)}</pre>'
+                        item += f'<small>{side}</small><pre class="{side}">{text}</pre>'
                 item += f"<small>{escape(usr)}</small></details>"
                 last_page = self.append_detail(module, token, item)
                 if first_page is None:
