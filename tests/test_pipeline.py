@@ -1,5 +1,6 @@
 import json
 import os
+import re
 import sys
 import unittest
 from pathlib import Path
@@ -9,6 +10,7 @@ from unittest.mock import patch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 import extract
 import private
+import report
 import snapshot
 
 
@@ -177,6 +179,25 @@ class PipelineTests(unittest.TestCase):
         initial.finish()
         self.assertIn("<td>—</td>", (self.root / "first/ios-summary.html").read_text())
 
+    def test_inline_spelling_and_unchanged_declaration(self):
+        a = symbol("a", "foo", "func foo()")
+        a["docComment"] = {"lines": [{"text": "The visiblity of X"}]}
+        self.compare("one", [a])
+        a["docComment"]["lines"][0]["text"] = "The visibility of X"
+        page = (self.compare("two", [a]) / "ios-changes-001.html").read_text()
+        self.assertIn("/// The visib<ins>i</ins>lity of X\nfunc foo()", page)
+        self.assertNotIn("<del>", page)
+        self.assertEqual(page.count("<ins>"), 1)
+
+    def test_inline_markup_and_html_escaping(self):
+        self.assertEqual(
+            report.highlight("A<B>", "A<C>"), ("A&lt;<del>B</del>&gt;", "A&lt;<ins>C</ins>&gt;")
+        )
+        self.assertEqual(
+            report.highlight("a\n<script>\nb", "a\nb"), ("a\n<del>&lt;script&gt;\n</del>b", "a\nb")
+        )
+        self.assertEqual(report.highlight("27.2", "27.3"), ("27.<del>2</del>", "27.<ins>3</ins>"))
+
     def test_availability_only_shows_changed_platforms(self):
         a = symbol("a", "Activity", "class Activity", "class")
         ios = {"domain": "iOS", "introduced": {"major": 16, "minor": 1}}
@@ -189,6 +210,7 @@ class PipelineTests(unittest.TestCase):
             {"domain": domain, "introduced": {"major": 27, "minor": 3}} for domain in platforms
         ]
         page = (self.compare("two", [a]) / "ios-changes-001.html").read_text()
+        page = re.sub(r"</?(?:ins|del)>", "", page)
         for domain in platforms:
             self.assertIn(f"- @available({domain}, unavailable)", page)
             self.assertIn(f"+ @available({domain} 27.3, *)", page)
@@ -205,12 +227,14 @@ class PipelineTests(unittest.TestCase):
         ]
         a["docComment"] = {"lines": [{"text": "After"}]}
         page = (self.compare("two", [a]) / "ios-changes-001.html").read_text()
+        page = re.sub(r"</?(?:ins|del)>", "", page)
         self.assertIn("+ @available(tvOS, deprecated: 27.0.1, message:", page)
         self.assertIn("&lt;script&gt;", page)
         for doc in ("Before", "After"):
             self.assertIn(f"/// {doc}\nfunc foo()", page)
         del a["availability"]
         page = (self.compare("three", [a]) / "ios-changes-001.html").read_text()
+        page = re.sub(r"</?(?:ins|del)>", "", page)
         self.assertIn("- @available(tvOS, deprecated:", page)
         self.assertNotIn("/// After", page)
 
@@ -221,6 +245,7 @@ class PipelineTests(unittest.TestCase):
         b["availability"] = [{"domain": "watchOS", "isUnconditionallyUnavailable": True}]
         b["docComment"] = {"lines": [{"text": "Async"}]}
         page = (self.compare("two", [a, b]) / "ios-changes-001.html").read_text()
+        page = re.sub(r"</?(?:ins|del)>", "", page)
         self.assertIn("/// Async\n@available(watchOS, unavailable)\nfunc foo() async", page)
         self.assertEqual(page.count("@available(watchOS"), 1)
 
