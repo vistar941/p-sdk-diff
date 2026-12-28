@@ -1,7 +1,6 @@
 """Handle authenticated operations. Never forward child output to Actions."""
 
 import base64
-import hashlib
 import json
 import os
 import re
@@ -10,14 +9,27 @@ import sys
 from pathlib import Path
 from urllib.parse import urlencode
 
-from conformances import exclude_objc_sendable
+SDK_BRANCH = re.compile(r"ios/(\d+\.\d+(?:\.\d+)?)-(\d+)([A-Z])(\d+)([a-z]?)")
 
 
-def branch_for(base, info):
-    identity = f"{info['xcode']}|{info['build']}|{info['version']}"
-    if info.get("exclude_objc_sendable", False):
-        identity += "|exclude-objc-sendable"
-    return f"sdk/iphoneos-{base[:12]}-{hashlib.sha256(identity.encode()).hexdigest()[:16]}"
+def branch_for(info):
+    name = f"ios/{info['version']}-{info['build']}"
+    if not SDK_BRANCH.fullmatch(name):
+        raise ValueError("Unexpected SDK identifier")
+    return name
+
+
+def sdk_order(name):
+    version, train, letter, number, suffix = SDK_BRANCH.fullmatch(name).groups()
+    parts = tuple(map(int, version.split(".")))
+    # Seed builds usually carry a trailing letter and a larger serial than the RC.
+    return parts + (0,) * (3 - len(parts)), not suffix, int(train), letter, int(number), suffix
+
+
+def predecessor(branch, heads, default):
+    target = sdk_order(branch)
+    candidates = (name for name in heads if SDK_BRANCH.fullmatch(name) and sdk_order(name) < target)
+    return max(candidates, key=sdk_order, default=default)
 
 
 class Destination:
@@ -94,41 +106,61 @@ class Destination:
         from extract import environment
 
         self.stage = "reading baseline"
-        self.clone(self.base, self.path)
         _, info = environment()
-        info = {**info, "exclude_objc_sendable": exclude_objc_sendable()}
-        manifest = self.path / "iphoneos/manifest.json"
-        if manifest.exists():
-            previous = json.loads(manifest.read_text())
-            if (
-                all(previous.get(k) == v for k, v in info.items())
-                and previous.get("schema") == 1
-                and set(previous["tasks"].values()) <= {"ok", "empty"}
-            ):
-                return "skip"
-        base = self.git("-C", str(self.path), "rev-parse", "HEAD")
-        branch = branch_for(base, info)
-        remote = self.git(
-            "-C", str(self.path), "ls-remote", "--heads", "origin", "refs/heads/" + branch
-        )
-        if not remote:
-            return "extract"
-        # Compiler-generated conformances can vary between two runs of the same build.
-        # Recover an interrupted publication from the exact snapshot already pushed.
-        sha = remote.split()[0]
-        pulls = self.pulls(branch)
-        if pulls and pulls[0]["head"]["sha"] == sha:
-            route = f"/pulls/{pulls[0]['number']}/artifacts"
-            if any(a["name"] == "ios-summary" and a["commit_oid"] == sha for a in self.api(route)):
-                return "skip"
-        self.clone(branch, self.work / "retry")
-        return "retry"
+        branch = branch_for(info)
+        refs = self.git("ls-remote", "--heads", self.url)
+        heads = {}
+        for line in refs.splitlines():
+            sha, ref = line.split()
+            heads[ref.removeprefix("refs/heads/")] = sha
 
-    def pulls(self, branch):
-        query = urlencode(
-            {"state": "open", "base": self.base, "head": self.repo.split("/")[0] + ":" + branch}
-        )
-        return self.api("/pulls?" + query)
+        if branch in heads:
+            sha = heads[branch]
+            pull = self.find_pull(branch, sha)
+            if pull and self.has_summary(pull, sha):
+                self.close(pull)
+                return "skip"
+            # Resume against the original parent even if another SDK arrived later.
+            (parent,) = self.api("/git/commits/" + sha)["parents"]
+            self.base = next(
+                name
+                for name, oid in heads.items()
+                if oid == parent["sha"] and (name == self.base or SDK_BRANCH.fullmatch(name))
+            )
+            self.clone(branch, self.work / "retry")
+        else:
+            self.base = predecessor(branch, heads, self.base)
+
+        self.clone(self.base, self.path)
+        if self.git("-C", str(self.path), "rev-parse", "HEAD") != heads[self.base]:
+            raise ValueError("Baseline changed")
+        root = self.path / "iphoneos"
+        if SDK_BRANCH.fullmatch(self.base):
+            previous = json.loads((root / "manifest.json").read_text())
+            if branch_for(previous) != self.base:
+                raise ValueError("Unexpected baseline SDK")
+        elif root.exists():
+            raise ValueError("Expected an empty baseline")
+        return "retry" if branch in heads else "extract"
+
+    def find_pull(self, branch, sha):
+        query = urlencode({"state": "all", "head": self.repo.split("/")[0] + ":" + branch})
+        return next((p for p in self.api("/pulls?" + query) if p["head"]["sha"] == sha), None)
+
+    def has_summary(self, pull, sha):
+        page = 1
+        while True:
+            items = self.api(f"/pulls/{pull['number']}/artifacts?per_page=100&page={page}")
+            if any(a["name"] == "ios-summary" and a["commit_oid"] == sha for a in items):
+                return True
+            if len(items) < 100:
+                return False
+            page += 1
+
+    def close(self, pull):
+        if pull["state"] == "open":
+            self.stage = "closing pull request"
+            self.api(f"/pulls/{pull['number']}", "PATCH", state="closed")
 
     def publish(self):
         self.stage = "checking snapshot"
@@ -142,22 +174,26 @@ class Destination:
 
         if git("remote", "get-url", "origin") != self.url:
             raise ValueError("Destination changed")
+        baseline = git("symbolic-ref", "--short", "HEAD")
+        if baseline != self.base and not SDK_BRANCH.fullmatch(baseline):
+            raise ValueError("Unexpected base branch")
+        self.base = baseline
         git("add", "-A", "--", "iphoneos")
         tree = git("write-tree")
         if tree == git("rev-parse", "HEAD^{tree}"):
             print("No changes.")
             return
         base = git("rev-parse", "HEAD")
-        if self.api("/commits/" + self.base)["sha"] != base:
+        if self.api("/git/ref/heads/" + self.base)["object"]["sha"] != base:
             raise ValueError("Baseline advanced during extraction")
         # Reuse the same head on a retry, including after a partial artifact upload.
-        branch = branch_for(base, info)
+        branch = branch_for(info)
         self.stage = "pushing snapshot"
         remote = git("ls-remote", "--heads", "origin", "refs/heads/" + branch)
         if remote:
             sha = remote.split()[0]
             commit = self.api("/git/commits/" + sha)
-            if commit["tree"]["sha"] != tree:
+            if commit["tree"]["sha"] != tree or [p["sha"] for p in commit["parents"]] != [base]:
                 raise ValueError("Unexpected remote tree")
         else:
             git(
@@ -172,11 +208,11 @@ class Destination:
             sha = git("rev-parse", "HEAD")
             git("push", "origin", "HEAD:refs/heads/" + branch)
         self.stage = "opening pull request"
-        pulls = self.pulls(branch)
+        existing = self.find_pull(branch, sha)
         reports = self.work / "reports"
         pull = (
-            pulls[0]
-            if pulls
+            existing
+            if existing
             else self.api(
                 "/pulls",
                 "POST",
@@ -186,13 +222,14 @@ class Destination:
                 body=(reports / "body.md").read_text(),
             )
         )
-        if pull["head"]["sha"] != sha:
+        if pull["head"]["sha"] != sha or pull["base"]["ref"] != self.base:
             raise ValueError("Pull request head changed")
         self.stage = "uploading HTML artifacts"
         # The summary is the completion marker and must be uploaded last.
         for file in [*sorted(reports.glob("ios-changes-*.html")), reports / "ios-summary.html"]:
             route = f"/pulls/{pull['number']}/artifacts/{file.stem}"
             self.api(route, "PUT", type="embedded_html", body=file.read_text(), commit_oid=sha)
+        self.close(pull)
         print("Private report published.")
 
 

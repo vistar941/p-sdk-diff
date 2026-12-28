@@ -7,7 +7,7 @@ on:
         type: boolean
         default: true
       xcode:
-        description: Xcode 27+ version or app (e.g. 27.3, 27.3 beta 2, 27.3 RC, 27.3 (27C5035i))
+        description: Xcode version or app (e.g. 16.4, 26.6, 27.3 beta 2, 27.3 RC, 27.3 (27C5035i))
         required: false
         type: string
   schedule:
@@ -30,6 +30,8 @@ jobs:
     if: >-
       github.ref == 'refs/heads/main' &&
       (github.event_name == 'workflow_dispatch' || vars.IOS_DAILY == 'true')
+    outputs:
+      runner: ${{ steps.plan.outputs.runner }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
@@ -38,6 +40,7 @@ jobs:
           persist-credentials: false
 
       - name: Validate Xcode request
+        id: plan
         run: python3 scripts/select_xcode.py plan
       - name: Test the pipeline
         run: python3 -m unittest discover -s tests
@@ -46,7 +49,7 @@ jobs:
   # succeeded and explicitly reported that the requested Xcode was absent.
   attempt_01:
     needs: plan
-    runs-on: xcode-27
+    runs-on: ${{ needs.plan.outputs.runner }}
     timeout-minutes: 330
     outputs: &result
       missing: ${{ steps.xcode.outputs.missing }}
@@ -80,7 +83,7 @@ jobs:
         if: steps.baseline.outputs.mode == 'extract' || steps.baseline.outputs.mode == 'retry'
         run: python3 scripts/snapshot.py "$WORK" "$WORK/destination"
 
-      - name: Publish private pull request and HTML
+      - name: Publish HTML and close the private pull request
         if: steps.baseline.outputs.mode == 'extract' || steps.baseline.outputs.mode == 'retry'
         env:
           REPORTS_REPOSITORY: ${{ secrets.REPORTS_REPOSITORY }}
@@ -95,153 +98,153 @@ jobs:
           fi
 
   attempt_02:
-    needs: attempt_01
+    needs: [plan, attempt_01]
     if: needs.attempt_01.outputs.missing == 'true'
-    runs-on: xcode-27
+    runs-on: ${{ needs.plan.outputs.runner }}
     timeout-minutes: 330
     outputs: *result
     steps: *attempt
 
   attempt_03:
-    needs: attempt_02
+    needs: [plan, attempt_02]
     if: needs.attempt_02.outputs.missing == 'true'
-    runs-on: xcode-27
+    runs-on: ${{ needs.plan.outputs.runner }}
     timeout-minutes: 330
     outputs: *result
     steps: *attempt
 
   attempt_04:
-    needs: attempt_03
+    needs: [plan, attempt_03]
     if: needs.attempt_03.outputs.missing == 'true'
-    runs-on: xcode-27
+    runs-on: ${{ needs.plan.outputs.runner }}
     timeout-minutes: 330
     outputs: *result
     steps: *attempt
 
   attempt_05:
-    needs: attempt_04
+    needs: [plan, attempt_04]
     if: needs.attempt_04.outputs.missing == 'true'
-    runs-on: xcode-27
+    runs-on: ${{ needs.plan.outputs.runner }}
     timeout-minutes: 330
     outputs: *result
     steps: *attempt
 
   attempt_06:
-    needs: attempt_05
+    needs: [plan, attempt_05]
     if: needs.attempt_05.outputs.missing == 'true'
-    runs-on: xcode-27
+    runs-on: ${{ needs.plan.outputs.runner }}
     timeout-minutes: 330
     outputs: *result
     steps: *attempt
 
   attempt_07:
-    needs: attempt_06
+    needs: [plan, attempt_06]
     if: needs.attempt_06.outputs.missing == 'true'
-    runs-on: xcode-27
+    runs-on: ${{ needs.plan.outputs.runner }}
     timeout-minutes: 330
     outputs: *result
     steps: *attempt
 
   attempt_08:
-    needs: attempt_07
+    needs: [plan, attempt_07]
     if: needs.attempt_07.outputs.missing == 'true'
-    runs-on: xcode-27
+    runs-on: ${{ needs.plan.outputs.runner }}
     timeout-minutes: 330
     outputs: *result
     steps: *attempt
 
   attempt_09:
-    needs: attempt_08
+    needs: [plan, attempt_08]
     if: needs.attempt_08.outputs.missing == 'true'
-    runs-on: xcode-27
+    runs-on: ${{ needs.plan.outputs.runner }}
     timeout-minutes: 330
     outputs: *result
     steps: *attempt
 
   attempt_10:
-    needs: attempt_09
+    needs: [plan, attempt_09]
     if: needs.attempt_09.outputs.missing == 'true'
-    runs-on: xcode-27
+    runs-on: ${{ needs.plan.outputs.runner }}
     timeout-minutes: 330
     outputs: *result
     steps: *attempt
 
   attempt_11:
-    needs: attempt_10
+    needs: [plan, attempt_10]
     if: needs.attempt_10.outputs.missing == 'true'
-    runs-on: xcode-27
+    runs-on: ${{ needs.plan.outputs.runner }}
     timeout-minutes: 330
     outputs: *result
     steps: *attempt
 
   attempt_12:
-    needs: attempt_11
+    needs: [plan, attempt_11]
     if: needs.attempt_11.outputs.missing == 'true'
-    runs-on: xcode-27
+    runs-on: ${{ needs.plan.outputs.runner }}
     timeout-minutes: 330
     outputs: *result
     steps: *attempt
 
   attempt_13:
-    needs: attempt_12
+    needs: [plan, attempt_12]
     if: needs.attempt_12.outputs.missing == 'true'
-    runs-on: xcode-27
+    runs-on: ${{ needs.plan.outputs.runner }}
     timeout-minutes: 330
     outputs: *result
     steps: *attempt
 
   attempt_14:
-    needs: attempt_13
+    needs: [plan, attempt_13]
     if: needs.attempt_13.outputs.missing == 'true'
-    runs-on: xcode-27
+    runs-on: ${{ needs.plan.outputs.runner }}
     timeout-minutes: 330
     outputs: *result
     steps: *attempt
 
   attempt_15:
-    needs: attempt_14
+    needs: [plan, attempt_14]
     if: needs.attempt_14.outputs.missing == 'true'
-    runs-on: xcode-27
+    runs-on: ${{ needs.plan.outputs.runner }}
     timeout-minutes: 330
     outputs: *result
     steps: *attempt
 
   attempt_16:
-    needs: attempt_15
+    needs: [plan, attempt_15]
     if: needs.attempt_15.outputs.missing == 'true'
-    runs-on: xcode-27
+    runs-on: ${{ needs.plan.outputs.runner }}
     timeout-minutes: 330
     outputs: *result
     steps: *attempt
 
   attempt_17:
-    needs: attempt_16
+    needs: [plan, attempt_16]
     if: needs.attempt_16.outputs.missing == 'true'
-    runs-on: xcode-27
+    runs-on: ${{ needs.plan.outputs.runner }}
     timeout-minutes: 330
     outputs: *result
     steps: *attempt
 
   attempt_18:
-    needs: attempt_17
+    needs: [plan, attempt_17]
     if: needs.attempt_17.outputs.missing == 'true'
-    runs-on: xcode-27
+    runs-on: ${{ needs.plan.outputs.runner }}
     timeout-minutes: 330
     outputs: *result
     steps: *attempt
 
   attempt_19:
-    needs: attempt_18
+    needs: [plan, attempt_18]
     if: needs.attempt_18.outputs.missing == 'true'
-    runs-on: xcode-27
+    runs-on: ${{ needs.plan.outputs.runner }}
     timeout-minutes: 330
     outputs: *result
     steps: *attempt
 
   attempt_20:
-    needs: attempt_19
+    needs: [plan, attempt_19]
     if: needs.attempt_19.outputs.missing == 'true'
-    runs-on: xcode-27
+    runs-on: ${{ needs.plan.outputs.runner }}
     timeout-minutes: 330
     outputs: *result
     steps: *attempt

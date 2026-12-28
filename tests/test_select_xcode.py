@@ -50,12 +50,15 @@ class XcodeTests(unittest.TestCase):
         self.assertIsNone(self.choose("27.2"))
 
     def test_plan(self):
+        self.assertEqual(xcode.Request.parse("16.4").runner, "macos-15")
+        self.assertEqual(xcode.Request.parse("Xcode_26.4.app").runner, "macos-26")
+        self.assertEqual(xcode.Request.parse("27.3 beta 2").runner, "xcode-27")
         for value in ("", "27", "27.3 Beta 2", "Xcode_27_beta_4.app", "28.0 RC"):
             xcode.Request.parse(value)
         for value in (
-            "16.4",
-            "26.4.1",
-            "Xcode_26.4.app",
+            "15.4",
+            "25.0",
+            "Xcode_17.4.app",
             "27.3 beta 0",
             "27.3 other",
             "27.3\ninvalid",
@@ -69,7 +72,7 @@ class XcodeTests(unittest.TestCase):
     @patch.object(xcode.subprocess, "run")
     def test_old_runner_default_is_rejected(self, run):
         run.return_value.stdout = "Xcode 26.4\nBuild version 17E202"
-        with self.assertRaisesRegex(SystemExit, "Xcode 27 or later"):
+        with self.assertRaisesRegex(SystemExit, "Unexpected Xcode"):
             xcode.main()
         run.assert_called_once()
 
@@ -100,10 +103,10 @@ class XcodeTests(unittest.TestCase):
     def test_job_chain(self):
         text = (Path(__file__).resolve().parents[1] / ".github/workflows/ios.yml").read_text()
         self.assertEqual(text.count("    steps: *attempt"), 19)
-        self.assertEqual(text.count("    runs-on: xcode-27"), 20)
+        self.assertEqual(text.count("    runs-on: ${{ needs.plan.outputs.runner }}"), 20)
         for i in range(2, 21):
             prev = f"attempt_{i - 1:02d}"
             self.assertIn(
-                f"  attempt_{i:02d}:\n    needs: {prev}\n    if: needs.{prev}.outputs.missing == 'true'",
+                f"  attempt_{i:02d}:\n    needs: [plan, {prev}]\n    if: needs.{prev}.outputs.missing == 'true'",
                 text,
             )
