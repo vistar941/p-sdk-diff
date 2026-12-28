@@ -1,6 +1,7 @@
 import json
 import os
 import re
+import subprocess
 import sys
 import unittest
 from pathlib import Path
@@ -313,6 +314,38 @@ class PipelineTests(unittest.TestCase):
             self.assertLessEqual(file.stat().st_size, snapshot.LIMIT)
         snapshot.save(self.root / "small", {"1": data["1"]}, layout)
         self.assertTrue((self.root / "small/View").is_dir())
+
+    @patch("extract.subprocess.run")
+    def test_clang_umbrella_retry(self, run):
+        headers = [self.root / name for name in ("A.h", "B.h", "Kit.h")]
+        for header in headers:
+            header.write_text("@interface Example")
+
+        def invoke(command, **kwargs):
+            graph = command[command.index("-o") + 1]
+            self.assertFalse(graph.exists())
+            graph.write_text("{}")
+            return subprocess.CompletedProcess(
+                command, int(command[command.index("-fobjc-arc") + 1].name != "Kit.h")
+            )
+
+        run.side_effect = invoke
+
+        def check(folder, inputs, expected, calls):
+            run.reset_mock()
+            task = ("Kit", "clang", inputs)
+            result = extract.run_task(task, self.root, "arm64-apple-ios18.5", self.root / folder)
+            self.assertEqual(result, ("Kit/clang", expected))
+            self.assertEqual(run.call_count, calls)
+
+        check("retry", headers, "ok", 2)
+        self.assertEqual(run.call_args_list[0].args[0][-3:], headers)
+        self.assertEqual(run.call_args.args[0][-3:], [headers[2], *headers[:2]])
+        check("first", [headers[2], *headers[:2]], "ok", 1)
+        check("absent", headers[:2], "failed", 1)
+        run.side_effect = None
+        run.return_value = subprocess.CompletedProcess([], 1)
+        check("already-first", [headers[2], *headers[:2]], "failed", 1)
 
     def test_nested_framework_and_modulemap(self):
         headers = self.root / "System/Library/Frameworks/A.framework/Frameworks/B.framework/Headers"
