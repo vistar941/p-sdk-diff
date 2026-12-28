@@ -4,6 +4,7 @@ import re
 import subprocess
 import sys
 import unittest
+from copy import deepcopy
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
@@ -179,6 +180,59 @@ class PipelineTests(unittest.TestCase):
         initial.compare("Kit", "swift", {}, {"a": row})
         initial.finish()
         self.assertIn("<td>—</td>", (self.root / "first/ios-summary.html").read_text())
+
+    def test_clang_formatting_only(self):
+        def text(value):
+            return {"kind": "text", "spelling": value}
+
+        for kind, prefix in (("objective-c.method", "- "), ("objective-c.type.method", "+ ")):
+            method = symbol("id", "foo", "foo")
+            method["kind"]["identifier"] = kind
+            method["identifier"]["interfaceLanguage"] = "objective-c"
+            method["names"] = {"navigator": [{"kind": "identifier", "spelling": "foo"}]}
+            method["declarationFragments"] = [text(" * "), text(" "), *method["names"]["navigator"]]
+            method["functionSignature"] = {"returns": [text(" * * ")]}
+            old = {"symbols": [method], "relationships": []}
+            new = deepcopy(old)
+            updated = new["symbols"][0]
+            updated["names"]["navigator"].insert(0, text(prefix))
+            updated["declarationFragments"][:2] = [text(" *")]
+            updated["functionSignature"]["returns"] = [text(" **")]
+            saved = deepcopy((old, new))
+            self.assertTrue(report.same_record("objective-c", old, new))
+            self.assertEqual((old, new), saved)
+            self.assertFalse(report.same_record("swift", old, new))
+            self.assertFalse(report.same_record("objective-c", None, new))
+            updated["names"]["navigator"][0] = text("+ " if prefix == "- " else "- ")
+            self.assertFalse(report.same_record("objective-c", old, new))
+
+    def test_c_semantic_changes_survive_formatting(self):
+        def row(pointer):
+            return {
+                "symbols": [
+                    {
+                        "kind": {"identifier": "c.func"},
+                        "declarationFragments": [
+                            {"kind": "typeIdentifier", "spelling": "T", "preciseIdentifier": "t"},
+                            {"kind": "text", "spelling": pointer},
+                            {"kind": "identifier", "spelling": "foo"},
+                        ],
+                    }
+                ],
+                "relationships": [],
+            }
+
+        old = row(" * * ")
+        self.assertTrue(report.same_record("c", old, row(" **")))
+        self.assertFalse(report.same_record("c", old, row(" *")))
+        self.assertFalse(report.same_record("c", row('"A * B"'), row('"A*B"')))
+        for index, key in ((0, "preciseIdentifier"), (0, "spelling"), (2, "spelling")):
+            new = row(" **")
+            new["symbols"][0]["declarationFragments"][index][key] = "changed"
+            self.assertFalse(report.same_record("c", old, new))
+        new = row(" **")
+        new["relationships"].append({"kind": "conformsTo", "target": "id"})
+        self.assertFalse(report.same_record("c", old, new))
 
     def test_inline_spelling_and_unchanged_declaration(self):
         a = symbol("a", "foo", "func foo()")
