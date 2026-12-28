@@ -1,6 +1,7 @@
 """Render a private PR summary and self-contained, escaped HTML pages."""
 
 import json
+import re
 from collections import Counter, defaultdict
 from difflib import SequenceMatcher
 from html import escape
@@ -169,6 +170,48 @@ def render(row, index, *, domains="ios"):
     return "\n".join(lines)
 
 
+def clang_fragments(value):
+    # Keep token boundaries, identifiers and pointer depth intact. Only Clang's
+    # text fragments can contribute a separator or padding around a pointer.
+    if isinstance(value, list):
+        return [clang_fragments(v) for v in value if v != {"kind": "text", "spelling": " "}]
+    if isinstance(value, dict):
+        if value.get("kind") == "text" and re.fullmatch(
+            r" *\*(?: *\*)*\)? *", value.get("spelling", "")
+        ):
+            return {**value, "spelling": re.sub(r" *\* *", "*", value["spelling"])}
+        return {k: clang_fragments(v) for k, v in value.items()}
+    return value
+
+
+def clang_symbol(symbol):
+    result = symbol.copy()
+    prefix = {"objective-c.method": "- ", "objective-c.type.method": "+ "}.get(
+        symbol["kind"]["identifier"]
+    )
+    names = symbol.get("names", {})
+    navigator = names.get("navigator")
+    if prefix and navigator and navigator[0] == {"kind": "text", "spelling": prefix}:
+        result["names"] = {**names, "navigator": navigator[1:]}
+    for field in ("declarationFragments", "functionSignature"):
+        if field in symbol:
+            result[field] = clang_fragments(symbol[field])
+    return result
+
+
+def same_record(language, old, new):
+    if old == new:
+        return True
+    if language not in ("c", "objective-c") or not old or not new:
+        return False
+
+    # Normalize only for equality. Render and persist the original records.
+    def comparable(row):
+        return {**row, "symbols": [clang_symbol(s) for s in row["symbols"]]}
+
+    return comparable(old) == comparable(new)
+
+
 class Report:
     def __init__(self, folder, previous, info):
         self.folder = folder
@@ -229,7 +272,7 @@ class Report:
         if not self.initial:
             for usr in sorted(before.keys() | after.keys()):
                 old, new = before.get(usr), after.get(usr)
-                if old == new:
+                if same_record(language, old, new):
                     continue
                 kind = "added" if not old else "removed" if not new else "changed"
                 counts[kind] += 1
