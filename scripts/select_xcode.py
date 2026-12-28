@@ -8,7 +8,7 @@ import sys
 from dataclasses import dataclass
 from pathlib import Path
 
-MIN_XCODE = 27
+LEGACY_RUNNERS = {16: "macos-15", 26: "macos-26"}
 VERSION = re.compile(
     r"(?P<version>\d+(?:\.\d+){0,2})"
     r"(?:[ ._-]*(?P<channel>beta|rc|release[ _-]candidate|stable)[ ._-]*(?P<number>\d+)?)?"
@@ -31,8 +31,12 @@ class Request:
     app: str = ""
 
     def __post_init__(self):
-        if self.version and self.version[0] < MIN_XCODE:
-            raise ValueError(f"Xcode {MIN_XCODE} or later is required")
+        if self.version and self.version[0] < 27 and self.version[0] not in LEGACY_RUNNERS:
+            raise ValueError("Use Xcode 16 or 26 and later")
+
+    @property
+    def runner(self):
+        return LEGACY_RUNNERS.get(self.version[0] if self.version else None, "xcode-27")
 
     @classmethod
     def parse(cls, value):
@@ -107,6 +111,7 @@ def output(key, value):
 def main():
     request = Request.parse(os.getenv("XCODE_REQUEST", ""))
     if sys.argv[1] == "plan":
+        output("runner", request.runner)
         return
     attempt = int(os.environ["GITHUB_JOB"].split("_")[-1])
     print(f"Runner {attempt}/20 · image {os.getenv('ImageVersion', 'unknown')}")
@@ -128,8 +133,8 @@ def main():
     ).stdout
     print(version.strip())
     major = re.match(r"Xcode (\d+)\b", version)
-    if not major or int(major[1]) < MIN_XCODE:
-        raise SystemExit(f"Xcode {MIN_XCODE} or later is required")
+    if not major or (int(major[1]) < 27 and LEGACY_RUNNERS.get(int(major[1])) != request.runner):
+        raise SystemExit("Unexpected Xcode version for the selected runner")
     subprocess.run(["xcrun", "--sdk", "iphoneos", "--show-sdk-version"], env=env, check=True)
     output("missing", "false")
 

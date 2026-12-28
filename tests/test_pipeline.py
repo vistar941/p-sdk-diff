@@ -340,7 +340,7 @@ class PipelineTests(unittest.TestCase):
         path = self.root / "destination/iphoneos"
         path.mkdir(parents=True)
         (path / "manifest.json").write_text(
-            json.dumps({"partial": False, "version": "1", "build": "2", "xcode": "3"})
+            json.dumps({"partial": False, "version": "18.5", "build": "22F76", "xcode": "3"})
         )
         (self.root / "reports").mkdir()
         (self.root / "reports/ios-summary.html").write_text("report")
@@ -350,15 +350,32 @@ class PipelineTests(unittest.TestCase):
         ):
             api.side_effect = [
                 {"private": True, "full_name": "example/destination", "default_branch": "main"},
-                {"sha": "base"},
-                {"tree": {"sha": "tree"}},
-                [{"number": 3, "head": {"sha": "head"}}],
+                {"object": {"sha": "base"}},
+                {"tree": {"sha": "tree"}, "parents": [{"sha": "base"}]},
+                [
+                    {
+                        "number": 3,
+                        "state": "open",
+                        "base": {"ref": "ios/18.4-22E20"},
+                        "head": {"sha": "head"},
+                    }
+                ],
                 {},
+                {"state": "closed"},
             ]
             dest = private.Destination(self.root)
-            git.side_effect = [dest.url, "", "tree", "old", "base", "head refs/heads/example"]
+            git.side_effect = [
+                dest.url,
+                "ios/18.4-22E20",
+                "",
+                "tree",
+                "old",
+                "base",
+                "head refs/heads/example",
+            ]
             dest.publish()
-            api.assert_called_with(
+            api.assert_called_with("/pulls/3", "PATCH", state="closed")
+            api.assert_any_call(
                 "/pulls/3/artifacts/ios-summary",
                 "PUT",
                 type="embedded_html",
@@ -367,7 +384,10 @@ class PipelineTests(unittest.TestCase):
             )
 
     @patch.dict("os.environ", REPORTS_REPOSITORY="example/destination", GH_TOKEN="fake")
-    @patch("extract.environment", return_value=(None, {"version": "1", "build": "2", "xcode": "3"}))
+    @patch(
+        "extract.environment",
+        return_value=(None, {"version": "18.5", "build": "22F76", "xcode": "3"}),
+    )
     def test_skip_and_resume(self, environment):
         with (
             patch.object(private.Destination, "api") as api,
@@ -380,32 +400,51 @@ class PipelineTests(unittest.TestCase):
                 "default_branch": "main",
             }
             dest = private.Destination(self.root)
-            git.side_effect = ["base", "", "base", "head ref", "base", "head ref"]
+            refs = "base refs/heads/main"
+            pushed = refs + "\nhead refs/heads/ios/18.5-22F76"
+            git.side_effect = [refs, "base", pushed, "base", pushed, pushed]
             self.assertEqual(dest.checkout(), "extract")
+            pull = {"number": 1, "head": {"sha": "head"}, "state": "open"}
+            summary = {"name": "ios-summary", "commit_oid": "head"}
             api.side_effect = [
                 [],
-                [{"number": 1, "head": {"sha": "head"}}],
-                [{"name": "ios-summary", "commit_oid": "head"}],
+                {"parents": [{"sha": "base"}]},
+                [pull],
+                [summary],
+                {"state": "closed"},
+                [{**pull, "state": "closed"}],
+                [summary],
             ]
             self.assertEqual(dest.checkout(), "retry")
             self.assertEqual(dest.checkout(), "skip")
-            manifest = dest.path / "iphoneos/manifest.json"
-            manifest.parent.mkdir(parents=True)
-            manifest_data = {
-                **environment.return_value[1],
-                "schema": 1,
-                "tasks": {"Kit/swift": "ok"},
-                "exclude_objc_sendable": True,
-            }
-            manifest.write_text(json.dumps(manifest_data))
+            api.assert_called_with("/pulls/1", "PATCH", state="closed")
             self.assertEqual(dest.checkout(), "skip")
-            with patch.dict(os.environ, EXCLUDE_OBJC_SENDABLE="false"):
-                git.side_effect = ["base", ""]
-                self.assertEqual(dest.checkout(), "extract")
-            self.assertNotEqual(
-                private.branch_for("base", manifest_data),
-                private.branch_for("base", environment.return_value[1]),
-            )
+            self.assertIn("state=all", api.call_args_list[-2].args[0])
+
+    def test_predecessor(self):
+        heads = [
+            "main",
+            "feature",
+            "ios/27.2-24B90",
+            "ios/27.10-24J1",
+            "ios/27.3-24C60",
+            "ios/27.3-24C5010a",
+            "ios/27.3-24C5009b",
+            "ios/18.5-22F76",
+            "ios/27.2.1-24B110",
+        ]
+        for branch, expected in [
+            ("ios/18.4-22E10", "main"),
+            ("ios/26.0-23A10", "ios/18.5-22F76"),
+            ("ios/27.2.1-24B100", "ios/27.2-24B90"),
+            ("ios/27.3-24C5009b", "ios/27.2.1-24B110"),
+            ("ios/27.3-24C5010a", "ios/27.3-24C5009b"),
+            ("ios/27.3-24C60", "ios/27.3-24C5010a"),
+            ("ios/27.11-24K1", "ios/27.10-24J1"),
+        ]:
+            self.assertEqual(private.predecessor(branch, heads, "main"), expected)
+        with self.assertRaises(ValueError):
+            private.branch_for({"version": "18.5", "build": "../bad"})
 
     @patch.dict("os.environ", REPORTS_REPOSITORY="example/destination", GH_TOKEN="fake")
     def test_first_publish(self):
@@ -416,7 +455,7 @@ class PipelineTests(unittest.TestCase):
         (reports / "ios-changes-001.html").write_text("page")
         manifest = self.root / "destination/iphoneos/manifest.json"
         manifest.parent.mkdir(parents=True)
-        info = {"partial": False, "version": "1", "build": "2", "xcode": "3"}
+        info = {"partial": False, "version": "18.5", "build": "22F76", "xcode": "3"}
         manifest.write_text(json.dumps(info))
         with (
             patch.object(private.Destination, "api") as api,
@@ -424,18 +463,20 @@ class PipelineTests(unittest.TestCase):
         ):
             api.side_effect = [
                 {"private": True, "full_name": "example/destination", "default_branch": "main"},
-                {"sha": "base"},
+                {"object": {"sha": "base"}},
                 [],
-                {"number": 1, "head": {"sha": "head"}},
+                {"number": 1, "state": "open", "base": {"ref": "main"}, "head": {"sha": "head"}},
                 {},
                 {},
+                {"state": "closed"},
             ]
             dest = private.Destination(self.root)
-            git.side_effect = [dest.url, "", "tree", "old", "base", "", "", "head", ""]
+            git.side_effect = [dest.url, "main", "", "tree", "old", "base", "", "", "head", ""]
             dest.publish()
-            branch = private.branch_for("base", info)
+            branch = private.branch_for(info)
             self.assertEqual(git.call_args.args[-1], "HEAD:refs/heads/" + branch)
-            self.assertEqual(api.call_args_list[-3].args, ("/pulls", "POST"))
-            self.assertEqual(api.call_args_list[-3].kwargs["head"], branch)
-            self.assertEqual(api.call_args_list[-2].kwargs["body"], "page")
-            self.assertEqual(api.call_args.kwargs["body"], "summary")
+            self.assertEqual(api.call_args_list[-4].args, ("/pulls", "POST"))
+            self.assertEqual(api.call_args_list[-4].kwargs["head"], branch)
+            self.assertEqual(api.call_args_list[-3].kwargs["body"], "page")
+            self.assertEqual(api.call_args_list[-2].kwargs["body"], "summary")
+        api.assert_called_with("/pulls/1", "PATCH", state="closed")
