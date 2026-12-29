@@ -1,0 +1,36 @@
+name: Update Xcode inventory
+on:
+  schedule:
+    - cron: '15 3 * * *' # 12:15 JST
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency: update-xcode-inventory
+
+jobs:
+  update:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: main
+      - name: Read the public runner inventory
+        run: |
+          curl -fsSL --retry 3 --max-time 30 \
+            https://raw.githubusercontent.com/actions/runner-images/main/images/macos/xcode-27-arm64-Readme.md \
+            -o "$RUNNER_TEMP/image.md"
+          python3 scripts/update_readme.py < "$RUNNER_TEMP/image.md"
+      - name: Publish changes to the table
+        run: |
+          if git diff --quiet -- README.md; then
+            echo "Xcode inventory is up to date."
+            exit 0
+          fi
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git commit -m 'Update available Xcode versions' -- README.md
+          git push origin HEAD:main
